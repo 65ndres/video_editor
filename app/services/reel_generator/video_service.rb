@@ -2,6 +2,53 @@ require "base64"
 require "fileutils"
 
 class ReelGenerator::VideoService
+  FPS = 30
+  # Silence kept after each scene's narration so sentences don't run together.
+  NARRATION_TAIL_SECONDS = 0.4
+  # Crossfade between scenes in the final story video.
+  SCENE_CROSSFADE_SECONDS = 0.6
+  DEFAULT_OUTPUT_SIZE = [ 1920, 1080 ].freeze
+  # x264 settings for every encode. Each scene is encoded more than once
+  # (still, scene with audio, final story), and TikTok/Instagram compress the
+  # upload again, so the extra bitrate keeps detail in the paper textures.
+  ENCODER_PRESET = "medium"
+  ENCODER_CRF = "18"
+  # Edge brightness (0-255, inverted) below which a uniform border counts as a
+  # white frame, and the smallest border worth trimming.
+  WHITE_BORDER_LIMIT = 24
+  MIN_BORDER_PX = 6
+  # Network errors (S3 / CDN resets) are retried this many times in total.
+  FETCH_ATTEMPTS = 3
+  # Captions show a few words at a time, timed across the narration.
+  CAPTION_WORDS_PER_LINE = 3
+  # Homebrew's default ffmpeg has no libass, so captions need ffmpeg-full there.
+  FFMPEG_FULL_BIN = "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"
+
+  # Opt-in render settings a story type can send (all absent = legacy behavior):
+  #   "fill_output" => true   every clip is scaled and cropped to exactly
+  #                            output_width x output_height (no black bars)
+  #   "caption_center_y"      caption line centre, in output pixels from the top
+  #   "caption_margin_right"  pixels kept free of captions on the right edge
+  def self.fill_output_size(params)
+    return unless ActiveModel::Type::Boolean.new.cast(params["fill_output"])
+
+    width  = params["output_width"].to_i
+    height = params["output_height"].to_i
+    return unless width.positive? && height.positive?
+
+    [ width - width % 2, height - height % 2 ]
+  end
+
+  def self.ffmpeg_bin
+    @ffmpeg_bin ||= ENV["FFMPEG_BIN"].presence || (File.executable?(FFMPEG_FULL_BIN) ? FFMPEG_FULL_BIN : "ffmpeg")
+  end
+
+  def self.subtitles_supported?
+    return @subtitles_supported if defined?(@subtitles_supported)
+
+    filters = IO.popen([ ffmpeg_bin, "-hide_banner", "-filters" ], err: File::NULL, &:read).to_s
+    @subtitles_supported = filters.match?(/^\s*\S+\s+subtitles\s/)
+  end
   # Local default: project root (story-{id}/...). Override with OUTPUT_MEDIA_PATH (e.g. Docker: /var/lib/output_media/).
   def self.storage_volume_path
     @storage_volume_path ||= begin
@@ -47,12 +94,15 @@ class ReelGenerator::VideoService
     FileUtils.mkdir_p(audio_folder)
     FileUtils.mkdir_p(merged_audio_video_folder)
 
-    unless fetch_media(audio_url, audio_x_path)
+    audio_x_path = fetch_media(audio_url, audio_x_path)
+    unless audio_x_path
       Rails.logger.error("generate_scene_video audio download failed job=#{job.id} scene=#{scene_id} url=#{audio_url}")
       return
     end
 
-    audio_length = probe_audio_length(audio_x_path)
+    audio_length = probe_stream_duration(audio_x_path)
+    audio_length = 3.0 unless audio_length.positive?
+    scene_length = audio_length + NARRATION_TAIL_SECONDS
     Rails.logger.info("generate_scene_video audio_length=#{audio_length} scene=#{scene_id}")
 
     images_urls = Array.wrap(images_urls).map(&:presence).compact
@@ -61,37 +111,42 @@ class ReelGenerator::VideoService
       return
     end
 
-    images_to_show = still_durations_for_audio(images_urls, audio_length)
+    output_mp4  = File.expand_path("#{scene_video_folder}/#{video_name}")
+    segments    = []
+    per_image   = scene_length / images_urls.length
+    output_size = nil
 
-    input_txt  = File.expand_path("#{scene_images_folder}/input.txt")
-    output_mp4 = File.expand_path("#{scene_video_folder}/#{video_name}")
-
-    File.open(input_txt, "w") do |f|
-      images_to_show.each_with_index do |image_data, i|
-        image_data.each do |url, duration_tenths|
-          image_name   = "image00#{ i + 1 }.jpg"
-          image_x_path = File.expand_path("#{scene_images_folder}/#{image_name}")
-          Rails.logger.info("generate_scene_video downloading image duration=#{duration_tenths / 10.0}s url=#{url}")
-          Down.download(url, destination: image_x_path)
-
-          duration_tenths.times do
-            f.write("file '#{image_x_path}' \n")
-            f.write("duration 0.1 \n")
-          end
-
-          f.write("file '#{image_x_path}' \n")
-        end
+    images_urls.each_with_index do |url, i|
+      image_x_path = fetch_media(url, File.expand_path("#{scene_images_folder}/image#{format('%03d', i + 1)}.jpg"))
+      unless image_x_path
+        Rails.logger.error("generate_scene_video image download failed job=#{job.id} scene=#{scene_id} url=#{url}")
+        return
       end
+
+      # With fill_output the still is drawn straight at the output size, so a
+      # large (e.g. 2K) image is scaled down once. Otherwise the video keeps the
+      # generated images' own size and orientation; the requested size is only
+      # a fallback when the image can't be probed.
+      output_size ||= fill_output_size(params) || even_size(probe_video_size(image_x_path)) || requested_output_size(params)
+
+      segment = File.expand_path("#{scene_video_folder}/segment#{format('%03d', i)}.mp4")
+      unless write_still(image_x_path, segment, per_image, output_size)
+        Rails.logger.error("generate_scene_video still failed job=#{job.id} scene=#{scene_id}")
+        return
+      end
+      segments << segment
     end
 
-    concat_ok = system(
-      "ffmpeg", "-y",
-      "-f", "concat", "-safe", "0",
-      "-i", input_txt,
-      "-fps_mode", "vfr",
-      "-pix_fmt", "yuv420p",
-      output_mp4
-    )
+    concat_ok = write_atomically(output_mp4) do |tmp_path|
+      if segments.one?
+        FileUtils.cp(segments.first, tmp_path)
+        true
+      else
+        input_txt = File.expand_path("#{scene_images_folder}/input.txt")
+        File.write(input_txt, segments.map { |path| "file '#{path}'\n" }.join)
+        system(ffmpeg_bin, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", input_txt, "-c", "copy", tmp_path)
+      end
+    end
 
     unless concat_ok && File.exist?(output_mp4)
       Rails.logger.error("generate_scene_video concat failed job=#{job.id} scene=#{scene_id}")
@@ -108,6 +163,7 @@ class ReelGenerator::VideoService
     audio_url    = params["audio_url"]
     scene_id     = params["scene_id"]
     video_url    = params["video_url"]
+    scene_text   = params["scene_text"]
     audio_name   = "audio.mp3"
 
     story_folder              = story_folder_for(story_id)
@@ -141,7 +197,14 @@ class ReelGenerator::VideoService
     # Absolute paths + no `cd`: after `cd` into merged folder, project-relative `-i` paths break.
     # Pad audio to the video length so concat does not start the next scene's
     # narration while this scene is still on screen.
-    success = write_aligned_av(output_in, video_in, audio_path: audio_in)
+    fill_size = fill_output_size(params)
+    captions = write_captions(
+      File.expand_path("#{merged_audio_video_folder}/captions.ass"), scene_text, video_in, audio_in,
+      size: fill_size,
+      center_y: params["caption_center_y"].presence&.to_i,
+      margin_right: params["caption_margin_right"].presence&.to_i
+    )
+    success  = write_scene_av(output_in, video_in, audio_in, captions_path: captions, fill_size: fill_size)
 
     unless success && File.exist?(output_in)
       Rails.logger.error("merge_audio_video ffmpeg failed job=#{job.id} scene=#{scene_id}")
@@ -163,7 +226,8 @@ class ReelGenerator::VideoService
       return
     end
 
-    story_scenes_folders = Dir.children(story_folder).grep(/\Ascene-\d+\z/).sort
+    # Sort numerically: "scene-10" must come after "scene-9".
+    story_scenes_folders = Dir.children(story_folder).grep(/\Ascene-\d+\z/).sort_by { |name| name[/\d+/].to_i }
 
     merged_videos = story_scenes_folders.filter_map do |scene_folder|
       path = File.join(story_folder, scene_folder, "merged_audio_video", "output.mp4")
@@ -176,40 +240,14 @@ class ReelGenerator::VideoService
     end
 
     ensure_story_layout!(story_id)
-    input_file = File.join(story_video_folder, "input.txt")
+
+    # The story type's outro (e.g. "The Gospel of the Lord" + app CTA) plays last,
+    # joined with the same crossfade as the scenes. A missing outro never blocks the story.
+    outro = fetch_outro(story_id, params["outro_video_url"])
+    merged_videos << outro if outro
     output_mp4 = File.join(story_video_folder, "output.mp4")
-    aligned_dir = File.join(story_video_folder, "aligned")
-    FileUtils.rm_rf(aligned_dir)
-    FileUtils.mkdir_p(aligned_dir)
 
-    aligned_videos = []
-    merged_videos.each_with_index do |merged_video_x_path, index|
-      aligned_path = File.join(aligned_dir, format("%03d.mp4", index))
-      unless write_aligned_av(aligned_path, merged_video_x_path)
-        Rails.logger.error(
-          "create_story_video align failed story=#{story_id} scene_video=#{merged_video_x_path}"
-        )
-        return
-      end
-      aligned_videos << aligned_path
-    end
-
-    File.open(input_file, "w") do |f|
-      aligned_videos.each do |aligned_video_path|
-        f.write("file '#{aligned_video_path}'\n")
-      end
-    end
-
-    success = system(
-      "ffmpeg", "-y",
-      "-f", "concat", "-safe", "0",
-      "-i", input_file,
-      "-c", "copy",
-      "-movflags", "+faststart",
-      output_mp4
-    )
-
-    unless success && File.exist?(output_mp4)
+    unless write_crossfaded_story(output_mp4, merged_videos, fill_size: fill_output_size(params))
       Rails.logger.error("create_story_video ffmpeg failed story=#{story_id}")
       return
     end
@@ -220,6 +258,47 @@ class ReelGenerator::VideoService
 
   def self.folder_generator
   end
+
+  # Downloads the outro next to the story and makes sure it has an audio track
+  # (the crossfade joins audio too). Returns its path, or nil to skip the outro.
+  def self.fetch_outro(story_id, outro_url)
+    return if outro_url.blank?
+
+    outro_folder = "#{story_folder_for(story_id)}/outro"
+    FileUtils.mkdir_p(outro_folder)
+    source = fetch_media(outro_url, "#{outro_folder}/source.mp4")
+    unless source && probe_stream_duration(source, "v:0").positive?
+      Rails.logger.error("create_story_video outro unusable story=#{story_id} url=#{outro_url}")
+      return
+    end
+    return source if audio_stream?(source)
+
+    with_audio = "#{outro_folder}/with_audio.mp4"
+    ok = write_atomically(with_audio) do |tmp_path|
+      system(
+        ffmpeg_bin, "-y", "-v", "error",
+        "-i", source, "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+        "-map", "0:v:0", "-map", "1:a", "-shortest",
+        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+        tmp_path
+      )
+    end
+    return with_audio if ok
+
+    Rails.logger.error("create_story_video outro silent track failed story=#{story_id}")
+    nil
+  end
+  private_class_method :fetch_outro
+
+  def self.audio_stream?(path)
+    raw = IO.popen(
+      [ "ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", path ],
+      err: File::NULL,
+      &:read
+    )
+    raw.to_s.strip.present?
+  end
+  private_class_method :audio_stream?
 
   def self.persist_scene_media(story_id:, scene_id:, audio_url: nil, video_url: nil, audio_base64: nil)
     ensure_story_layout!(story_id)
@@ -237,21 +316,6 @@ class ReelGenerator::VideoService
 
     { "audio_path" => saved_audio, "video_path" => saved_video }
   end
-
-  def self.still_durations_for_audio(images_urls, audio_length)
-    count = images_urls.length
-    total_tenths = [audio_length, 1].max * 10
-    base_tenths = total_tenths / count
-    remainder = total_tenths % count
-
-    images_urls.each_with_index.map do |url, index|
-      tenths = base_tenths
-      tenths += 1 if index < remainder
-      tenths = 1 if tenths < 1
-      { url => tenths }
-    end
-  end
-  private_class_method :still_durations_for_audio
 
   def self.write_audio_bytes(audio_path, audio_base64)
     return if audio_base64.blank?
@@ -277,40 +341,289 @@ class ReelGenerator::VideoService
 
     # Always re-download remote URLs. Scene regeneration writes to the same
     # output.mp4 path, so keeping an existing dest would stitch the old clip.
-    Down.download(
-      source,
-      destination: download_path,
-      headers: { "User-Agent" => "video-editor" }
-    )
+    attempts = 0
+    begin
+      attempts += 1
+      Down.download(
+        source,
+        destination: download_path,
+        headers: { "User-Agent" => "video-editor" }
+      )
+    rescue Down::ConnectionError, Down::SSLError, Down::TimeoutError, Down::ServerError => e
+      raise if attempts >= FETCH_ATTEMPTS
+
+      Rails.logger.warn("fetch_media retry #{attempts}/#{FETCH_ATTEMPTS} source=#{source} error=#{e.class}: #{e.message}")
+      sleep(2 * attempts)
+      retry
+    end
     File.expand_path(download_path) if File.exist?(download_path)
-  rescue Down::NotFound, Down::ClientError, Down::ServerError, Down::TimeoutError => e
+  rescue Down::Error => e
     Rails.logger.error("fetch_media failed source=#{source} dest=#{download_path} error=#{e.class}: #{e.message}")
     nil
   end
   private_class_method :fetch_media
 
-  def self.probe_audio_length(audio_path)
-    length = probe_stream_duration(audio_path).ceil
-    length.positive? ? length : 3
-  end
-  private_class_method :probe_audio_length
+  def self.requested_output_size(params)
+    width  = params["output_width"].to_i
+    height = params["output_height"].to_i
+    return DEFAULT_OUTPUT_SIZE.dup unless width.positive? && height.positive?
 
-  # ffmpeg concat copies audio and video independently. If a clip's audio is
-  # shorter than its video, the next clip's audio starts while the previous
-  # picture is still showing. Pad audio with silence up to the video duration.
-  def self.write_aligned_av(output_path, video_path, audio_path: nil)
-    duration = probe_stream_duration(video_path, "v:0")
-    return false unless duration.positive?
-
-    duration_s = format("%.6f", duration)
-    cmd = ["ffmpeg", "-y", "-i", video_path]
-    cmd += ["-i", audio_path] if audio_path
-    cmd += ["-c:v", "copy", "-c:a", "aac", "-ar", "44100", "-ac", "2"]
-    cmd += ["-map", "0:v", "-map", "1:a"] if audio_path
-    cmd += ["-af", "apad=whole_dur=#{duration_s}", "-t", duration_s, output_path]
-    system(*cmd) && File.exist?(output_path)
+    [ width - width % 2, height - height % 2 ]
   end
-  private_class_method :write_aligned_av
+  private_class_method :requested_output_size
+
+  def self.even_size(size)
+    return unless size
+
+    width, height = size
+    [ width - width % 2, height - height % 2 ]
+  end
+  private_class_method :even_size
+
+  # Some generated images come wrapped in a white margin/panel frame. Returns
+  # an ffmpeg crop filter that removes it, or nil when the image is full-bleed.
+  def self.white_border_crop(image_path)
+    log = IO.popen(
+      [ ffmpeg_bin, "-v", "info", "-i", image_path,
+        "-vf", "negate,cropdetect=limit=#{WHITE_BORDER_LIMIT}:round=2:skip=0:reset=0",
+        "-frames:v", "1", "-f", "null", "-" ],
+      err: [ :child, :out ],
+      &:read
+    )
+    w, h, x, y = log.to_s.scan(/crop=(\d+):(\d+):(\d+):(\d+)/).last&.map(&:to_i)
+    image_w, image_h = probe_video_size(image_path)
+    return unless w && image_w && w.positive? && h.positive?
+
+    borders = [ x, y, image_w - w - x, image_h - h - y ]
+    return if borders.max < MIN_BORDER_PX
+
+    "crop=#{w}:#{h}:#{x}:#{y}"
+  end
+  private_class_method :white_border_crop
+
+  # Holds the image still (no zoom or pan) for the whole duration, filling
+  # the output size.
+  def self.write_still(image_path, output_path, duration, output_size)
+    width, height = output_size
+    frames = [ (duration * FPS).round, 1 ].max
+
+    filter = [
+      white_border_crop(image_path),
+      "scale=#{width}:#{height}:force_original_aspect_ratio=increase:flags=lanczos",
+      "crop=#{width}:#{height}",
+      "setsar=1",
+      "format=yuv420p"
+    ].compact.join(",")
+
+    write_atomically(output_path) do |tmp_path|
+      system(
+        ffmpeg_bin, "-y", "-v", "error",
+        "-loop", "1", "-framerate", FPS.to_s,
+        "-i", image_path,
+        "-vf", filter,
+        "-frames:v", frames.to_s,
+        "-c:v", "libx264", "-preset", ENCODER_PRESET, "-crf", ENCODER_CRF, "-tune", "stillimage",
+        "-movflags", "+faststart",
+        tmp_path
+      )
+    end
+  end
+  private_class_method :write_still
+
+  # ffmpeg writes to a unique temp file next to `path`, which is renamed into
+  # place only on success. Two jobs for the same scene (duplicate requests)
+  # would otherwise write one output.mp4 at once and interleave into a
+  # corrupt file; this way the last one to finish wins with a whole file.
+  def self.write_atomically(path)
+    tmp_path = File.join(File.dirname(path), ".#{File.basename(path, '.*')}-#{SecureRandom.hex(6)}#{File.extname(path)}")
+    ok = yield(tmp_path) && File.exist?(tmp_path)
+    File.rename(tmp_path, path) if ok
+    !!ok
+  ensure
+    FileUtils.rm_f(tmp_path) if tmp_path
+  end
+  private_class_method :write_atomically
+
+  # The scene lasts as long as its narration (plus a short breath). If the
+  # visual is shorter, hold its last frame; if it is longer (fixed-length AI
+  # clips), cut it so no scene ends in silence. The voice is never cut.
+  def self.write_scene_av(output_path, video_path, audio_path, captions_path: nil, fill_size: nil)
+    video_duration = probe_stream_duration(video_path, "v:0")
+    audio_duration = probe_stream_duration(audio_path)
+    return false unless video_duration.positive? && audio_duration.positive?
+
+    target = audio_duration + NARRATION_TAIL_SECONDS
+    hold   = [ target - video_duration, 0 ].max
+    target_s = format("%.3f", target)
+
+    write_atomically(output_path) do |tmp_path|
+      system(
+        ffmpeg_bin, "-y", "-v", "error",
+        "-i", video_path, "-i", audio_path,
+        "-filter_complex",
+        "[0:v]fps=#{FPS},#{fill_filter(fill_size)}tpad=stop_mode=clone:stop_duration=#{format('%.3f', hold)}#{captions_filter(captions_path)},setsar=1,format=yuv420p[v];" \
+        "[1:a]aresample=44100,aformat=channel_layouts=stereo,apad[a]",
+        "-map", "[v]", "-map", "[a]",
+        "-t", target_s,
+        "-c:v", "libx264", "-preset", ENCODER_PRESET, "-crf", ENCODER_CRF,
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        tmp_path
+      )
+    end
+  end
+  private_class_method :write_scene_av
+
+  # Writes an ASS caption file for the scene narration: a few words at a time,
+  # each shown for a share of the narration proportional to its length.
+  # Returns nil when there is nothing to caption or ffmpeg can't burn subtitles.
+  def self.write_captions(path, text, video_path, audio_path, size: nil, center_y: nil, margin_right: nil)
+    words = text.to_s.split
+    return if words.empty?
+
+    unless subtitles_supported?
+      Rails.logger.warn("captions skipped: #{ffmpeg_bin} has no subtitles filter (install ffmpeg-full or set FFMPEG_BIN)")
+      return
+    end
+
+    duration = probe_stream_duration(audio_path)
+    width, height = size || probe_video_size(video_path)
+    return unless duration.positive? && width && height
+
+    # Default: bottom-centred, 18% up. With center_y each line is centred on
+    # that height, inside the margins (the right one clears Reels' buttons).
+    margin_l = (width * 0.08).round
+    margin_r = [ margin_right.to_i, margin_l ].max
+    position = ""
+    alignment = 2
+    if center_y.to_i.positive?
+      alignment = 5
+      position  = "{\\pos(#{((margin_l + width - margin_r) / 2.0).round},#{center_y.to_i})}"
+    end
+
+    lines  = words.each_slice(CAPTION_WORDS_PER_LINE).map { |slice| slice.join(" ") }
+    total  = lines.sum { |line| line.length + 1 }.to_f
+    start  = 0.0
+    events = lines.map do |line|
+      finish = start + duration * (line.length + 1) / total
+      event  = "Dialogue: 0,#{ass_time(start)},#{ass_time(finish)},Default,,0,0,0,,#{position}#{ass_escape(line)}"
+      start  = finish
+      event
+    end
+
+    font_size = (height * 0.05).round
+    File.write(path, <<~ASS)
+      [Script Info]
+      ScriptType: v4.00+
+      PlayResX: #{width}
+      PlayResY: #{height}
+      WrapStyle: 0
+
+      [V4+ Styles]
+      Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+      Style: Default,Arial,#{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,#{(font_size * 0.08).round(1)},#{(font_size * 0.04).round(1)},#{alignment},#{margin_l},#{margin_r},#{(height * 0.18).round},1
+
+      [Events]
+      Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+      #{events.join("\n")}
+    ASS
+    path
+  end
+  private_class_method :write_captions
+
+  # Scales the picture to cover the size and crops the overflow, so it fills
+  # the frame exactly. Empty when no fill size was requested.
+  def self.fill_filter(fill_size)
+    return "" unless fill_size
+
+    width, height = fill_size
+    "scale=#{width}:#{height}:force_original_aspect_ratio=increase:flags=lanczos,crop=#{width}:#{height},"
+  end
+  private_class_method :fill_filter
+
+  def self.captions_filter(captions_path)
+    return "" if captions_path.blank?
+
+    ",subtitles=filename='#{captions_path}'"
+  end
+  private_class_method :captions_filter
+
+  def self.ass_time(seconds)
+    centis = (seconds * 100).round
+    format("%d:%02d:%02d.%02d", centis / 360_000, (centis / 6000) % 60, (centis / 100) % 60, centis % 100)
+  end
+  private_class_method :ass_time
+
+  def self.ass_escape(text)
+    text.gsub("\\", "\\\\").gsub("{", "\\{").gsub("}", "\\}")
+  end
+  private_class_method :ass_escape
+
+  # Joins scene clips with video crossfades. Narration is laid end to end, so
+  # every scene keeps its full audio and the picture blends across the pause
+  # between sentences. Each clip's picture is padded by half a fade on the end
+  # and the fade is centred on the boundary, keeping audio and video in sync.
+  def self.write_crossfaded_story(output_path, clips, fill_size: nil)
+    durations = clips.map { |clip| probe_stream_duration(clip) }
+    return false if durations.any? { |d| !d.positive? }
+
+    width, height = fill_size || probe_video_size(clips.first)
+    return false unless width && height
+
+    fade = [ SCENE_CROSSFADE_SECONDS, durations.min / 3.0 ].min
+    half = fade / 2.0
+    total = durations.sum
+    graph = []
+
+    clips.each_index do |i|
+      # Legacy: letterbox clips that differ from the first. With a fill size,
+      # every clip (outro included) is cropped to fill the frame instead.
+      fit = fill_size ? fill_filter(fill_size) : "scale=#{width}:#{height}:force_original_aspect_ratio=decrease," \
+                                               "pad=#{width}:#{height}:(ow-iw)/2:(oh-ih)/2,"
+      graph << "[#{i}:v]fps=#{FPS},#{fit}setsar=1,format=yuv420p," \
+               "tpad=stop_mode=clone:stop_duration=#{format('%.3f', half)},settb=AVTB[v#{i}]"
+      graph << "[#{i}:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,apad," \
+               "atrim=0:#{format('%.3f', durations[i])},asetpts=PTS-STARTPTS[a#{i}]"
+    end
+
+    last_v = "v0"
+    elapsed = 0.0
+    clips.each_index.drop(1).each do |i|
+      elapsed += durations[i - 1]
+      out = "x#{i}"
+      graph << "[#{last_v}][v#{i}]xfade=transition=fade:duration=#{format('%.3f', fade)}:" \
+               "offset=#{format('%.3f', elapsed - half)}[#{out}]"
+      last_v = out
+    end
+
+    ending = format("%.3f", [ total - 1.0, 0 ].max)
+    graph << "[#{last_v}]fade=t=in:st=0:d=0.5,fade=t=out:st=#{ending}:d=1,trim=0:#{format('%.3f', total)}[vout]"
+    graph << "#{clips.each_index.map { |i| "[a#{i}]" }.join}concat=n=#{clips.length}:v=0:a=1," \
+             "afade=t=out:st=#{ending}:d=1[aout]"
+
+    cmd = [ ffmpeg_bin, "-y", "-v", "error" ]
+    clips.each { |clip| cmd += [ "-i", clip ] }
+    cmd += [
+      "-filter_complex", graph.join(";"),
+      "-map", "[vout]", "-map", "[aout]",
+      "-c:v", "libx264", "-preset", ENCODER_PRESET, "-crf", ENCODER_CRF,
+      "-c:a", "aac", "-b:a", "192k",
+      "-movflags", "+faststart"
+    ]
+    write_atomically(output_path) { |tmp_path| system(*cmd, tmp_path) }
+  end
+  private_class_method :write_crossfaded_story
+
+  def self.probe_video_size(path)
+    raw = IO.popen(
+      [ "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", path ],
+      err: File::NULL,
+      &:read
+    )
+    width, height = raw.to_s.strip.split(",").map(&:to_i)
+    [ width, height ] if width.to_i.positive? && height.to_i.positive?
+  end
+  private_class_method :probe_video_size
 
   def self.probe_stream_duration(path, stream_spec = nil)
     cmd = ["ffprobe", "-v", "error"]

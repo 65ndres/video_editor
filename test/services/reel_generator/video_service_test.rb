@@ -50,4 +50,28 @@ class ReelGenerator::VideoServiceTest < ActiveSupport::TestCase
     assert_not downloaded
     assert_equal "LOCAL_VIDEO", File.binread(dest)
   end
+
+  test "fill_output_size is only set when a story type opts in" do
+    svc = ReelGenerator::VideoService
+    assert_nil svc.fill_output_size({ "output_width" => 1080, "output_height" => 1920 })
+    assert_equal [ 1080, 1920 ], svc.fill_output_size({ "fill_output" => true, "output_width" => 1080, "output_height" => 1920 })
+    assert_equal [ 1080, 1920 ], svc.fill_output_size({ "fill_output" => "true", "output_width" => "1081", "output_height" => "1920" })
+    assert_nil svc.fill_output_size({ "fill_output" => true })
+  end
+
+  test "captions centre on caption_center_y and keep the right margin clear" do
+    skip "ffmpeg has no subtitles filter" unless ReelGenerator::VideoService.subtitles_supported?
+
+    audio = File.join(@tmp, "a.mp3")
+    system(ReelGenerator::VideoService.ffmpeg_bin, "-v", "error", "-f", "lavfi", "-i", "sine=d=2", audio)
+    path = File.join(@tmp, "c.ass")
+
+    ReelGenerator::VideoService.send(:write_captions, path, "one two three four", nil, audio,
+                                     size: [ 1080, 1920 ], center_y: 1325, margin_right: 140)
+    ass = File.read(path)
+
+    assert_includes ass, "PlayResX: 1080"
+    assert_match(/Style: Default,.*,5,86,140,\d+,1/, ass)
+    assert_includes ass, "{\\pos(513,1325)}one two three"
+  end
 end

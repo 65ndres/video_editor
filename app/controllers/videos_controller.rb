@@ -5,8 +5,10 @@ class VideosController < ApplicationController
     job = Job.find_by_gen_id(params["gen_id"])
 
     if job
-      if job.status == 1
+      if job.status == Job::COMPLETED
         render json: { "success": "true", "status": 204, "body": { "completed": true, "file_path": job.file_path  } }
+      elsif job.status == Job::FAILED
+        render json: { "success": "true", "status": 204, "body": { "completed": false, "failed": true, "error": "Generation failed" } }
       else
         render json: { "success": "true", "status": 204, "body": { "completed": false, "error": "Not ready yet" } }
       end
