@@ -696,16 +696,16 @@ class ReelGenerator::VideoService
     graph << "#{clips.each_index.map { |i| "[a#{i}]" }.join}concat=n=#{clips.length}:v=0:a=1," \
              "afade=t=out:st=#{ending}:d=1[aout]"
 
-    cmd = [ ffmpeg_bin, "-y", "-v", "error" ]
-    clips.each { |clip| cmd += [ "-i", clip ] }
-    cmd += [
+    args = [ "-y", "-v", "error" ]
+    clips.each { |clip| args += [ "-i", clip ] }
+    args += [
       "-filter_complex", graph.join(";"),
       "-map", "[vout]", "-map", "[aout]",
       "-c:v", "libx264", "-preset", ENCODER_PRESET, "-crf", ENCODER_CRF,
       "-c:a", "aac", "-b:a", "192k",
       "-movflags", "+faststart"
     ]
-    write_atomically(output_path) { |tmp_path| system(*cmd, tmp_path) }
+    write_atomically(output_path) { |tmp_path| system([ ffmpeg_bin, "ffmpeg" ], *args, tmp_path) }
   end
   private_class_method :write_crossfaded_story
 
