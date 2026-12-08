@@ -21,6 +21,15 @@ class ReelGenerator::VideoService
   FETCH_ATTEMPTS = 3
   # Captions show a few words at a time, timed across the narration.
   CAPTION_WORDS_PER_LINE = 3
+  # Captions-only scenes use the Promesas verse card art (the background and
+  # dove logo serenity-api's verse of the day images use). Light film grain
+  # keeps the upscaled gradient from banding.
+  KARAOKE_BACKGROUND = Rails.root.join("app/assets/images/karaoke/background.jpg").to_s
+  KARAOKE_LOGO = Rails.root.join("app/assets/images/karaoke/logo.png").to_s
+  # Brand fonts (Avenir Next) for captions, when present. Not in git: copy the
+  # font files here on each machine; without them libass falls back to a
+  # system font.
+  FONTS_DIR = ENV.fetch("CAPTION_FONTS_DIR", Rails.root.join("storage/fonts").to_s)
   # Homebrew's default ffmpeg has no libass, so captions need ffmpeg-full there.
   FFMPEG_FULL_BIN = "/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg"
 
@@ -182,6 +191,13 @@ class ReelGenerator::VideoService
 
     scene_video_path = "#{scene_folder}/video/output.mp4"
     audio_in = fetch_media(audio_url, audio_x_path)
+
+    # Captions-only story types have no picture of their own: the scene is the
+    # narration over a brand background with karaoke captions.
+    if karaoke?(params)
+      return merge_karaoke_scene(job, params, audio_in, merged_audio_video_folder, output_mp4)
+    end
+
     video_in = fetch_media(video_url, scene_video_path) || fetch_media(video_url, video_x_path)
 
     if audio_in.blank? || video_in.blank?
@@ -258,6 +274,85 @@ class ReelGenerator::VideoService
 
   def self.folder_generator
   end
+
+  def self.karaoke?(params)
+    ActiveModel::Type::Boolean.new.cast(params["karaoke"])
+  end
+
+  def self.merge_karaoke_scene(job, params, audio_path, folder, output_mp4)
+    scene_id = params["scene_id"]
+    if audio_path.blank?
+      Rails.logger.error("merge_audio_video karaoke audio missing job=#{job.id} scene=#{scene_id} audio_url=#{params['audio_url']}")
+      return
+    end
+
+    size = fill_output_size(params) || requested_output_size(params)
+    output_path = File.expand_path(output_mp4)
+    ok = write_karaoke_scene(
+      output_path, audio_path, File.expand_path(folder),
+      text: params["scene_text"], word_timings: params["word_timings"], size: size,
+      center_y: params["karaoke_center_y"].presence&.to_i,
+      heading: params["karaoke_heading"], reference: params["karaoke_reference"]
+    )
+    unless ok && File.exist?(output_path)
+      Rails.logger.error("merge_audio_video karaoke ffmpeg failed job=#{job.id} scene=#{scene_id}")
+      return
+    end
+
+    job.update("status": 1, "file_path": output_mp4)
+  end
+  private_class_method :merge_karaoke_scene
+
+  # The narration over the verse card, with every word on screen and each
+  # one filling in as it is spoken (see KaraokeCaptions).
+  def self.write_karaoke_scene(output_path, audio_path, folder, text:, word_timings:, size:, center_y: nil, heading: nil, reference: nil)
+    audio_duration = probe_stream_duration(audio_path)
+    return false unless audio_duration.positive?
+
+    duration = audio_duration + NARRATION_TAIL_SECONDS
+    layout = ReelGenerator::KaraokeCaptions.layout(size, center_y: center_y)
+    background = write_karaoke_background("#{folder}/background.mp4", duration, size, layout)
+    return false unless background
+
+    unless subtitles_supported?
+      Rails.logger.error("karaoke scene needs the subtitles filter: #{ffmpeg_bin} has none (install ffmpeg-full or set FFMPEG_BIN)")
+      return false
+    end
+
+    words = ReelGenerator::KaraokeCaptions.words_for(text, word_timings, audio_duration)
+    captions = ReelGenerator::KaraokeCaptions.write(
+      "#{folder}/captions.ass", words, duration: duration, size: size, center_y: center_y,
+      heading: heading, reference: reference
+    )
+    write_scene_av(output_path, background, audio_path, captions_path: captions, fill_size: size)
+  end
+
+  # The background art scaled to cover the frame (cropping the sides, as the
+  # serenity TikTok image does) with the logo centred under the card.
+  def self.write_karaoke_background(output_path, duration, size, layout)
+    width, height = size
+    frames = [ (duration * FPS).ceil, 1 ].max
+    logo_height = layout.logo.height
+
+    ok = write_atomically(output_path) do |tmp_path|
+      system(
+        ffmpeg_bin, "-y", "-v", "error",
+        "-loop", "1", "-framerate", FPS.to_s, "-i", KARAOKE_BACKGROUND,
+        "-i", KARAOKE_LOGO,
+        "-filter_complex",
+        "[0:v]scale=#{width}:#{height}:force_original_aspect_ratio=increase,crop=#{width}:#{height},noise=alls=4:allf=t[bg];" \
+        "[1:v]scale=-2:#{logo_height}[logo];" \
+        "[bg][logo]overlay=x=(main_w-overlay_w)/2:y=#{layout.logo.y},setsar=1,format=yuv420p[v]",
+        "-map", "[v]",
+        "-frames:v", frames.to_s,
+        "-c:v", "libx264", "-preset", ENCODER_PRESET, "-crf", ENCODER_CRF,
+        "-movflags", "+faststart",
+        tmp_path
+      )
+    end
+    output_path if ok
+  end
+  private_class_method :write_karaoke_background
 
   # Downloads the outro next to the story and makes sure it has an audio track
   # (the crossfade joins audio too). Returns its path, or nil to skip the outro.
@@ -544,7 +639,8 @@ class ReelGenerator::VideoService
   def self.captions_filter(captions_path)
     return "" if captions_path.blank?
 
-    ",subtitles=filename='#{captions_path}'"
+    fonts = File.directory?(FONTS_DIR) ? ":fontsdir='#{FONTS_DIR}'" : ""
+    ",subtitles=filename='#{captions_path}'#{fonts}"
   end
   private_class_method :captions_filter
 
