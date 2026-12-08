@@ -80,7 +80,6 @@ class ReelGenerator::VideoService
   end
 
   def self.generate_scene_video(job)
-
     params      = job.params_sent
     story_id    = params["story_id"]
     scene_id    = params["scene_id"]
@@ -227,7 +226,7 @@ class ReelGenerator::VideoService
       return
     end
 
-    job.update("status": 1, "file_path": output_mp4 )
+    job.update("status": 1, "file_path": output_mp4)
   end
 
 
@@ -722,20 +721,19 @@ class ReelGenerator::VideoService
   private_class_method :probe_video_size
 
   def self.probe_stream_duration(path, stream_spec = nil)
-    cmd = ["ffprobe", "-v", "error"]
-    cmd += ["-select_streams", stream_spec] if stream_spec
-    cmd += ["-show_entries", stream_spec ? "stream=duration" : "format=duration", "-of", "csv=p=0", path]
+    cmd = [ "ffprobe", "-v", "error" ]
+    cmd += [ "-select_streams", stream_spec ] if stream_spec
+    cmd += [ "-show_entries", stream_spec ? "stream=duration" : "format=duration", "-of", "csv=p=0", path ]
     raw = IO.popen(cmd, err: File::NULL, &:read)
     duration = raw.to_f
     return duration if duration.positive?
 
     raw = IO.popen(
-      ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+      [ "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path ],
       err: File::NULL,
       &:read
     )
     raw.to_f
   end
   private_class_method :probe_stream_duration
-
 end
