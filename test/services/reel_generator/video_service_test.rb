@@ -74,4 +74,35 @@ class ReelGenerator::VideoServiceTest < ActiveSupport::TestCase
     assert_match(/Style: Default,.*,5,86,140,\d+,1/, ass)
     assert_includes ass, "{\\pos(513,1325)}one two three"
   end
+
+  test "karaoke scenes render the narration over the verse card" do
+    skip "ffmpeg has no subtitles filter" unless ReelGenerator::VideoService.subtitles_supported?
+
+    audio = File.join(@tmp, "a.mp3")
+    system(ReelGenerator::VideoService.ffmpeg_bin, "-v", "error", "-f", "lavfi", "-i", "sine=d=1", audio)
+    output = File.join(@tmp, "out.mp4")
+
+    ok = ReelGenerator::VideoService.send(:write_karaoke_scene, output, audio, @tmp,
+                                          text: "Come to me", word_timings: nil, size: [ 216, 384 ])
+
+    assert ok
+    assert_in_delta 1.4, ReelGenerator::VideoService.send(:probe_stream_duration, output), 0.15
+    assert_equal [ 216, 384 ], ReelGenerator::VideoService.send(:probe_video_size, output)
+    assert_includes File.read(File.join(@tmp, "captions.ass")), "Come"
+  end
+
+  test "karaoke merges need no source video" do
+    skip "ffmpeg has no subtitles filter" unless ReelGenerator::VideoService.subtitles_supported?
+
+    audio = File.join(@tmp, "a.mp3")
+    system(ReelGenerator::VideoService.ffmpeg_bin, "-v", "error", "-f", "lavfi", "-i", "sine=d=1", audio)
+    job = Job.create!(action_name: "merge_audio_video", class_name: "ReelGenerator::VideoService", gen_id: SecureRandom.uuid,
+                      params_sent: { "story_id" => 1, "scene_id" => 2, "audio_url" => audio, "scene_text" => "Come to me",
+                                     "karaoke" => true, "fill_output" => true, "output_width" => 216, "output_height" => 384 })
+
+    ReelGenerator::VideoService.merge_audio_video(job)
+
+    assert_equal 1, job.reload.status
+    assert File.exist?(File.join(@tmp, "story-1/scene-2/merged_audio_video/output.mp4"))
+  end
 end

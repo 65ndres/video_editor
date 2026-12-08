@@ -1,0 +1,13 @@
+{
+  "ignored_warnings": [
+    {
+      "warning_type": "Unmaintained Dependency",
+      "fingerprint": "d84924377155b41e094acae7404ec2e521629d86f97b0ff628e3d1b263f8101c",
+      "file": "Gemfile.lock",
+      "line": 171,
+      "message": "Support for Rails 7.2.3.1 ended on 2026-08-09",
+      "note": "Accepted until the Rails 8 upgrade. The app runs only inside the local content studio container and is not exposed publicly."
+    }
+  ],
+  "brakeman_version": "8.1.1"
+}

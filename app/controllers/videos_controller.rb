@@ -21,7 +21,6 @@ class VideosController < ApplicationController
   private
 
   def required_params(*list)
-
     all_present = list.reduce(true) do |is_present, param|
       is_present && params[param].present?
     end
@@ -30,5 +29,4 @@ class VideosController < ApplicationController
       render json: { "success": "false", "status": 404, "body": { "error": "Missing params" } }
     end
   end
-
 end
