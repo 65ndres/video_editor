@@ -45,8 +45,8 @@ class ReelGenerator::KaraokeCaptionsTest < ActiveSupport::TestCase
       # "Come" starts at 0.0 and "to" at 0.5: it fills for 50 centiseconds.
       assert_includes ass, "{\\kf50}Come {\\kf30}to {\\kf40}me,"
       assert_includes ass, "Dialogue: 0,0:00:00.00,0:00:03.40,Card"
-      assert_includes ass, "Heading,,0,0,0,,{\\pos(540,421)}Verse of the day"
-      assert_includes ass, "Address,,0,0,0,,{\\pos(540,1058)}Matthew 11:28-30"
+      assert_includes ass, "Heading,,0,0,0,,{\\pos(540,330)}Verse of the day"
+      assert_includes ass, "Address,,0,0,0,,{\\pos(540,1148)}Matthew 11:28-30"
     end
   end
 

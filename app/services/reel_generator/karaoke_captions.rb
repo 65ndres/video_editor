@@ -37,6 +37,9 @@ class ReelGenerator::KaraokeCaptions
   # The box always has room for this many lines at BODY_SIZE; longer scenes
   # shrink the text (down to MIN_BODY_SIZE), then turn the page.
   BOX_LINES = 5
+  # The box is this much taller than BOX_LINES needs; the extra height goes
+  # to the text area (font sizes stay the same, more lines fit a page).
+  BOX_HEIGHT_SCALE = 1.3
   LOGO_HEIGHT = 180
   GAP = 70
   RADIUS = 30
@@ -85,8 +88,9 @@ class ReelGenerator::KaraokeCaptions
     width, height = size
     s = height / BASE_HEIGHT
     box_w = (width * BOX_WIDTH).round
-    text_h = BOX_LINES * BODY_SIZE * LINE_HEIGHT * s
-    box_h = ((BOX_PADDING_TOP + BOX_PADDING_BOTTOM + ADDRESS_GAP + ADDRESS_SIZE) * s + text_h).round
+    chrome_h = (BOX_PADDING_TOP + BOX_PADDING_BOTTOM + ADDRESS_GAP + ADDRESS_SIZE) * s
+    box_h = ((chrome_h + BOX_LINES * BODY_SIZE * LINE_HEIGHT * s) * BOX_HEIGHT_SCALE).round
+    text_h = box_h - chrome_h
     logo_h = (LOGO_HEIGHT * s).round
     gap = GAP * s
     group_h = HEADING_LINE_HEIGHT * s + gap + box_h + gap + logo_h
